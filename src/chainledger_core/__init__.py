@@ -9,15 +9,15 @@ from .client import (
 )
 from .guardrails import NeutralLanguageViolation, assert_neutral_language, find_violations
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 __all__ = [
-    "ChainLedgerClient",
     "AddressFlowMetrics",
-    "TokenTransfer",
+    "ChainLedgerClient",
     "ContractInfo",
     "MaxBytesBilledExceeded",
+    "NeutralLanguageViolation",
+    "TokenTransfer",
     "assert_neutral_language",
     "find_violations",
-    "NeutralLanguageViolation",
 ]

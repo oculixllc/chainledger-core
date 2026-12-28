@@ -15,5 +15,4 @@ critical.
 ## Scope
 
 This covers chainledger-core itself. It does not cover:
-- The hosted chainledger_api service (report those separately, contact TBD)
-- Vulnerabilities in dependencies (report upstream, but let us know too)
+- Vulnerabilities in third-party dependencies (report upstream, but let us know too)

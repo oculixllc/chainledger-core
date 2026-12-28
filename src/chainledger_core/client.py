@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional, Protocol
+from typing import Protocol
 
 
 class BigQueryLike(Protocol):
@@ -28,7 +28,7 @@ class BigQueryLike(Protocol):
     depends on -- defined as a Protocol so tests can inject a fake
     without needing real BigQuery credentials or network access."""
 
-    def query(self, sql: str, job_config: "QueryJobConfigLike") -> "QueryJobLike": ...
+    def query(self, sql: str, job_config: QueryJobConfigLike) -> QueryJobLike: ...
 
 
 class QueryJobConfigLike(Protocol):
@@ -55,8 +55,8 @@ class AddressFlowMetrics:
     total_value_in_wei: int
     total_value_out_wei: int
     unique_counterparties: int
-    first_seen: Optional[datetime]
-    last_seen: Optional[datetime]
+    first_seen: datetime | None
+    last_seen: datetime | None
     lookback_days: int
 
 
@@ -65,18 +65,20 @@ class TokenTransfer:
     token_address: str
     from_address: str
     to_address: str
-    value: str  # kept as string -- ERC-20 values can exceed float precision
+    value: str  # kept as string -- ERC-20 values can exceed float precision; base units (e.g. wei)
     transaction_hash: str
     block_timestamp: datetime
+    block_number: int
+    log_index: int
 
 
 @dataclass
 class ContractInfo:
     address: str
     is_contract: bool
-    is_erc20: bool
-    is_erc721: bool
-    first_deployed: Optional[datetime]
+    is_erc20: bool | None
+    is_erc721: bool | None
+    first_deployed: datetime | None
 
 
 # Default ceiling on bytes billed per query. Callers can override it per
@@ -98,7 +100,7 @@ class ChainLedgerClient:
         self._bq = bq_client
         self._dataset = _validate_dataset(dataset)
 
-    def _run(self, sql: str, params: dict, max_bytes_billed: int):
+    def _run(self, sql: str, params: dict, max_bytes_billed: int, *, timeout: float | None = None):
         """Every query in this class goes through here, so
         max_bytes_billed is enforced in exactly one place, not
         re-implemented per method."""
@@ -135,9 +137,23 @@ class ChainLedgerClient:
             )
 
         try:
-            return list(self._bq.query(sql, job_config=job_config).result())
+            job = self._bq.query(sql, job_config=job_config)
+            if timeout is not None:
+                return list(job.result(timeout=timeout))
+            return list(job.result())
         except Exception as err:
-            if "bytes billed" in str(err).lower() or "maximumbytesbilled" in str(err).lower():
+            # Structured BigQuery error check (e.g. GoogleAPI / BigQuery backend error reasons)
+            errors = getattr(err, "errors", None)
+            if isinstance(errors, list):
+                for e in errors:
+                    if isinstance(e, dict) and e.get("reason") == "bytesBilledLimitExceeded":
+                        raise MaxBytesBilledExceeded(
+                            f"Query would exceed the {max_bytes_billed}-byte cap. "
+                            "Narrow the lookback window or raise max_bytes_billed explicitly."
+                        ) from err
+
+            err_msg = str(err).lower()
+            if any(k in err_msg for k in ("bytes billed", "bytesbilled", "maximumbytesbilled", "exceeded limit for bytes billed")):
                 raise MaxBytesBilledExceeded(
                     f"Query would exceed the {max_bytes_billed}-byte cap. "
                     "Narrow the lookback window or raise max_bytes_billed explicitly."
@@ -145,7 +161,12 @@ class ChainLedgerClient:
             raise
 
     def address_flow_metrics(
-        self, address: str, *, lookback_days: int = 30, max_bytes_billed: int = DEFAULT_MAX_BYTES_BILLED
+        self,
+        address: str,
+        *,
+        lookback_days: int = 30,
+        max_bytes_billed: int = DEFAULT_MAX_BYTES_BILLED,
+        timeout: float | None = None,
     ) -> AddressFlowMetrics:
         address = _normalize_address(address)
         _validate_positive_int("lookback_days", lookback_days)
@@ -162,7 +183,12 @@ class ChainLedgerClient:
             WHERE (to_address = @address OR from_address = @address)
               AND block_timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @lookback_days DAY)
         """
-        rows = self._run(sql, {"address": address, "lookback_days": lookback_days}, max_bytes_billed)
+        rows = self._run(
+            sql,
+            {"address": address, "lookback_days": lookback_days},
+            max_bytes_billed,
+            timeout=timeout,
+        )
         row = rows[0] if rows else _empty_flow_row()
         return AddressFlowMetrics(
             address=address,
@@ -177,24 +203,31 @@ class ChainLedgerClient:
         )
 
     def token_transfers(
-        self, address: str, *, lookback_days: int = 30, limit: int = 50, max_bytes_billed: int = DEFAULT_MAX_BYTES_BILLED
+        self,
+        address: str,
+        *,
+        lookback_days: int = 30,
+        limit: int = 50,
+        max_bytes_billed: int = DEFAULT_MAX_BYTES_BILLED,
+        timeout: float | None = None,
     ) -> list[TokenTransfer]:
         address = _normalize_address(address)
         _validate_positive_int("limit", limit)
         _validate_positive_int("lookback_days", lookback_days)
         limit = min(limit, MAX_TOKEN_TRANSFERS)
         sql = f"""
-            SELECT token_address, from_address, to_address, value, transaction_hash, block_timestamp
+            SELECT token_address, from_address, to_address, value, transaction_hash, block_timestamp, block_number, log_index
             FROM `{self._dataset}.token_transfers`
             WHERE block_timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @lookback_days DAY)
               AND (from_address = @address OR to_address = @address)
-            ORDER BY block_timestamp DESC
+            ORDER BY block_timestamp DESC, block_number DESC, log_index DESC, transaction_hash
             LIMIT @limit
         """
         rows = self._run(
             sql,
             {"address": address, "lookback_days": lookback_days, "limit": limit},
             max_bytes_billed,
+            timeout=timeout,
         )
         return [
             TokenTransfer(
@@ -204,11 +237,19 @@ class ChainLedgerClient:
                 value=str(r["value"]),
                 transaction_hash=r["transaction_hash"],
                 block_timestamp=r["block_timestamp"],
+                block_number=int(r.get("block_number", 0)),
+                log_index=int(r.get("log_index", 0)),
             )
             for r in rows
         ]
 
-    def contract_info(self, address: str, *, max_bytes_billed: int = DEFAULT_MAX_BYTES_BILLED) -> ContractInfo:
+    def contract_info(
+        self,
+        address: str,
+        *,
+        max_bytes_billed: int = DEFAULT_MAX_BYTES_BILLED,
+        timeout: float | None = None,
+    ) -> ContractInfo:
         address = _normalize_address(address)
         sql = f"""
             SELECT address, is_erc20, is_erc721, block_timestamp
@@ -217,16 +258,24 @@ class ChainLedgerClient:
             ORDER BY block_timestamp ASC
             LIMIT 1
         """
-        rows = self._run(sql, {"address": address}, max_bytes_billed)
+        rows = self._run(sql, {"address": address}, max_bytes_billed, timeout=timeout)
         if not rows:
-            return ContractInfo(address=address, is_contract=False, is_erc20=False, is_erc721=False, first_deployed=None)
+            return ContractInfo(
+                address=address,
+                is_contract=False,
+                is_erc20=False,
+                is_erc721=False,
+                first_deployed=None,
+            )
         row = rows[0]
+        is_erc20 = bool(row["is_erc20"]) if row.get("is_erc20") is not None else None
+        is_erc721 = bool(row["is_erc721"]) if row.get("is_erc721") is not None else None
         return ContractInfo(
             address=address,
             is_contract=True,
-            is_erc20=bool(row["is_erc20"]),
-            is_erc721=bool(row["is_erc721"]),
-            first_deployed=row["block_timestamp"],
+            is_erc20=is_erc20,
+            is_erc721=is_erc721,
+            first_deployed=row.get("block_timestamp"),
         )
 
     def wallet_label(self, metrics: AddressFlowMetrics) -> str:
@@ -234,6 +283,10 @@ class ChainLedgerClient:
         Deliberately NOT a risk/compliance label. See guardrails.py;
         this method's output is exactly the kind of text that should
         pass assert_neutral_language()."""
+        if metrics.tx_count_in < 0 or metrics.tx_count_out < 0:
+            raise ValueError(
+                f"Transaction counts cannot be negative (got in={metrics.tx_count_in}, out={metrics.tx_count_out})"
+            )
         total_tx = metrics.tx_count_in + metrics.tx_count_out
         if total_tx == 0:
             return "no activity in window"

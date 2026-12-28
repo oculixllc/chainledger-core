@@ -56,9 +56,18 @@ class NeutralLanguageViolation(Exception):
         self.text = text
         self.matched_terms = matched_terms
         super().__init__(
-            f"Text contains {len(matched_terms)} compliance/risk-framing term(s) "
-            f"not allowed in ChainLedgerAI output: {matched_terms}"
+            f"Neutral language violation: prohibited terms detected: {', '.join(matched_terms)}. "
+            "ChainLedger returns objective metrics only, never compliance or risk judgments."
         )
+
+    def __str__(self) -> str:
+        return (
+            f"Neutral language violation: prohibited terms detected: {', '.join(self.matched_terms)}. "
+            "ChainLedger returns objective metrics only, never compliance or risk judgments."
+        )
+
+    def __repr__(self) -> str:
+        return f"NeutralLanguageViolation(matched_terms={self.matched_terms!r})"
 
 
 def find_violations(text: str) -> list[str]:
@@ -79,7 +88,7 @@ def assert_neutral_language(text: str) -> str:
     """Raises NeutralLanguageViolation if text contains any banned
     compliance/risk-framing language; returns the text unchanged if
     clean. Call this on every piece of AI-generated or templated text
-    before it leaves chainledger_api -- see main.py's /summarize route."""
+    before returning it to users or downstream callers."""
     violations = find_violations(text)
     if violations:
         raise NeutralLanguageViolation(text, violations)

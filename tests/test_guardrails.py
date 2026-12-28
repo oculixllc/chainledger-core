@@ -77,3 +77,16 @@ def test_case_insensitive_deduplication():
     assert len(violations) == 1
     assert violations[0] == "AML"
 
+
+def test_neutral_language_violation_sanitizes_repr_and_str():
+    secret_text = "Sensitive user data with AML violation."
+    with pytest.raises(NeutralLanguageViolation) as exc_info:
+        assert_neutral_language(secret_text)
+
+    exc = exc_info.value
+    # Exception string mentions detected violation terms, not raw payload
+    assert "AML" in str(exc)
+    assert "Sensitive user data" not in str(exc)
+    assert "Sensitive user data" not in repr(exc)
+    assert repr(exc) == "NeutralLanguageViolation(matched_terms=['AML'])"
+

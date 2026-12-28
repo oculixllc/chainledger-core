@@ -3,6 +3,17 @@
 
 # Changelog
 
+## [0.2.0] - 2026-12-28
+### Added
+- Result enrichment: `TokenTransfer` dataclass now contains `block_number` and `log_index` fields, enabling deterministic intra-transaction and intra-block ordering.
+- Deterministic token transfer sorting: query now orders by `block_timestamp DESC, block_number DESC, log_index DESC, transaction_hash`.
+- Query execution controls: added optional `timeout` parameter to `ChainLedgerClient` query methods, passed directly to query job results.
+- Robust error parsing: structured BigQuery error reasons (such as `bytesBilledLimitExceeded`) are now parsed prior to message string matching.
+- Tri-state contract metadata: `ContractInfo.is_erc20` and `ContractInfo.is_erc721` typed as `Optional[bool]` preserving tri-state BigQuery schema semantics (True, False, or None when undetermined).
+- Sanitized exception representation: `NeutralLanguageViolation` hides raw input payloads from `__str__` and `__repr__` to prevent sensitive data leakage in log traces.
+- Input validation: `wallet_label()` now rejects negative transaction counts.
+- CI/CD & Governance: Python test matrix expanded to 3.10-3.13; wheel build and clean venv smoke test added to CI; `publish.yml` verifies git tag matches package version; Dependabot configured for GitHub Actions; dev dependencies updated.
+
 ## [0.1.2] - 2026-12-28
 ### Fixed
 - Guardrails: normalized word separators (hyphens, underscores, multiple spaces) and expanded banned terms to prevent evasion (sanctioned, blacklist, blocklist, illicit funds, high-risk, fraud-risk, compliance risk, kyc).

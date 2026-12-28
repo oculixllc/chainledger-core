@@ -18,8 +18,10 @@ VALID_ADDR = "0x" + "a" * 40
 class FakeJob:
     def __init__(self, rows):
         self._rows = rows
+        self.timeout_called_with = None
 
-    def result(self):
+    def result(self, timeout=None):
+        self.timeout_called_with = timeout
         return self._rows
 
 
@@ -229,4 +231,127 @@ def test_contract_info_returns_typed_contract_info():
     assert info.is_erc20 is True
     assert info.is_erc721 is False
     assert info.first_deployed == datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+
+def test_contract_info_handles_null_flags_and_not_found():
+    # When contract row is not found
+    fake_empty = FakeBigQueryClient(lambda sql, cfg: [])
+    client_empty = ChainLedgerClient(fake_empty)
+    info_empty = client_empty.contract_info(VALID_ADDR)
+    assert info_empty.is_contract is False
+    assert info_empty.is_erc20 is False
+    assert info_empty.is_erc721 is False
+    assert info_empty.first_deployed is None
+
+    # When contract exists but boolean flags are NULL in BigQuery
+    row_nulls = {
+        "address": VALID_ADDR,
+        "is_erc20": None,
+        "is_erc721": None,
+        "block_timestamp": datetime(2023, 6, 1, tzinfo=timezone.utc),
+    }
+    fake_nulls = FakeBigQueryClient(lambda sql, cfg: [row_nulls])
+    client_nulls = ChainLedgerClient(fake_nulls)
+    info_nulls = client_nulls.contract_info(VALID_ADDR)
+    assert info_nulls.is_contract is True
+    assert info_nulls.is_erc20 is None
+    assert info_nulls.is_erc721 is None
+    assert info_nulls.first_deployed == datetime(2023, 6, 1, tzinfo=timezone.utc)
+
+
+def test_token_transfers_happy_path_with_block_number_and_log_index():
+    rows = [
+        {
+            "token_address": "0x" + "1" * 40,
+            "from_address": VALID_ADDR,
+            "to_address": "0x" + "2" * 40,
+            "value": "1000000000000000000",
+            "transaction_hash": "0x" + "3" * 64,
+            "block_timestamp": datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
+            "block_number": 20000000,
+            "log_index": 42,
+        },
+        {
+            "token_address": "0x" + "4" * 40,
+            "from_address": "0x" + "5" * 40,
+            "to_address": VALID_ADDR,
+            "value": "5000000",
+            "transaction_hash": "0x" + "6" * 64,
+            "block_timestamp": datetime(2026, 1, 1, 11, 0, 0, tzinfo=timezone.utc),
+            "block_number": 19999990,
+            "log_index": 1,
+        },
+    ]
+    fake = FakeBigQueryClient(lambda sql, cfg: rows)
+    client = ChainLedgerClient(fake)
+    transfers = client.token_transfers(VALID_ADDR, lookback_days=7, limit=10)
+
+    assert len(transfers) == 2
+    assert transfers[0].token_address == "0x" + "1" * 40
+    assert transfers[0].value == "1000000000000000000"
+    assert transfers[0].block_number == 20000000
+    assert transfers[0].log_index == 42
+    assert transfers[1].block_number == 19999990
+    assert transfers[1].log_index == 1
+
+    # Verify query includes block_number and log_index ordering
+    last_sql = fake.calls[-1]["sql"]
+    assert "block_number" in last_sql
+    assert "log_index" in last_sql
+    assert "ORDER BY block_timestamp DESC, block_number DESC, log_index DESC" in last_sql
+
+
+def test_wallet_label_moderate_frequency_and_negative_rejection():
+    client = ChainLedgerClient(FakeBigQueryClient(lambda sql, cfg: []))
+
+    # Moderate frequency bucket (10 to 199 total txs)
+    mod1 = AddressFlowMetrics(VALID_ADDR, 5, 5, 0, 0, 2, None, None, 30)
+    mod2 = AddressFlowMetrics(VALID_ADDR, 100, 99, 0, 0, 20, None, None, 30)
+    assert client.wallet_label(mod1) == "moderate-frequency"
+    assert client.wallet_label(mod2) == "moderate-frequency"
+
+    # Reject negative transaction counts
+    neg_in = AddressFlowMetrics(VALID_ADDR, -1, 5, 0, 0, 2, None, None, 30)
+    neg_out = AddressFlowMetrics(VALID_ADDR, 5, -2, 0, 0, 2, None, None, 30)
+    with pytest.raises(ValueError, match="Transaction counts cannot be negative"):
+        client.wallet_label(neg_in)
+    with pytest.raises(ValueError, match="Transaction counts cannot be negative"):
+        client.wallet_label(neg_out)
+
+
+def test_query_timeout_is_passed_to_job_result():
+    last_job = None
+
+    def responder(sql, cfg):
+        return [{"tx_count_in": 1, "tx_count_out": 0, "total_value_in": 0, "total_value_out": 0, "unique_counterparties": 1, "first_seen": None, "last_seen": None}]
+
+    class TimeoutTrackingFakeClient(FakeBigQueryClient):
+        def query(self, sql, job_config):
+            nonlocal last_job
+            job = FakeJob(self._responder(sql, job_config))
+            last_job = job
+            self.calls.append({"sql": sql, "job_config": job_config})
+            return job
+
+    fake = TimeoutTrackingFakeClient(responder)
+    client = ChainLedgerClient(fake)
+    client.address_flow_metrics(VALID_ADDR, timeout=45.0)
+
+    assert last_job is not None
+    assert last_job.timeout_called_with == 45.0
+
+
+def test_structured_error_reason_bytes_billed_limit_exceeded():
+    class BigQueryErrorWithStructuredReason(Exception):
+        def __init__(self):
+            self.errors = [{"reason": "bytesBilledLimitExceeded", "message": "Custom message without matching text"}]
+            super().__init__("Some backend error occurred")
+
+    def responder(sql, cfg):
+        raise BigQueryErrorWithStructuredReason()
+
+    fake = FakeBigQueryClient(responder)
+    client = ChainLedgerClient(fake)
+    with pytest.raises(MaxBytesBilledExceeded):
+        client.address_flow_metrics(VALID_ADDR)
 

@@ -40,6 +40,15 @@ jobs:
         run: pipx install poetry
       - name: Install dependencies
         run: poetry install
+      - name: Verify git tag matches package version
+        run: |
+          PKG_VERSION=$(poetry version -s)
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "Error: Tag '$GITHUB_REF_NAME' does not match pyproject.toml version '$PKG_VERSION'" >&2
+            exit 1
+          fi
+          echo "Verified tag '$GITHUB_REF_NAME' matches package version '$PKG_VERSION'"
       - name: Lint and test before publishing
         run: |
           poetry run ruff check src/ tests/

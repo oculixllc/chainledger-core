@@ -63,8 +63,8 @@ except NeutralLanguageViolation as e:
 ```
 
 Run any AI-generated or templated text describing on-chain activity
-through this before returning it to a user. `chainledger_api`'s
-`/summarize` endpoint does this on every response.
+through this before returning it to a user or client application. Downstream
+API endpoints should apply this check to every response.
 
 ## Schema note
 
