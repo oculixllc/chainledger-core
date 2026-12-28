@@ -46,3 +46,34 @@ def test_violation_exception_carries_original_text_and_matches():
         assert_neutral_language("Flagged for AML and KYC review.")
     assert exc_info.value.text == "Flagged for AML and KYC review."
     assert len(exc_info.value.matched_terms) == 2
+
+
+@pytest.mark.parametrize("bypass_text", [
+    "high-risk wallet",
+    "risk-score: 87",
+    "risk  score",
+    "money-laundering",
+    "suspicious-activity",
+    "fraud-risk",
+    "sanctioned address",
+    "blacklisted",
+    "blocklist match",
+    "illicit funds",
+    "compliance risk",
+    "watch list",
+    "terrorist financing",
+    "flagged wallet",
+    "K.Y.C. required",
+])
+def test_guardrail_bypass_variants_are_caught(bypass_text):
+    violations = find_violations(bypass_text)
+    assert len(violations) >= 1
+    with pytest.raises(NeutralLanguageViolation):
+        assert_neutral_language(bypass_text)
+
+
+def test_case_insensitive_deduplication():
+    violations = find_violations("AML and aml screening")
+    assert len(violations) == 1
+    assert violations[0] == "AML"
+

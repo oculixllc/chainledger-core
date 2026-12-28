@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "chainledger-core"
-version = "0.1.0"
+version = "0.1.2"
 description = "Neutral, read-only on-chain data over public BigQuery datasets."
 authors = ["Oculix LLC"]
 license = "MIT"

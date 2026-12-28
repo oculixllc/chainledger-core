@@ -29,24 +29,27 @@ bq = bigquery.Client()  # needs BigQuery credentials + a project with
                          # the public dataset
 client = ChainLedgerClient(bq)
 
+address = "0x0000000000000000000000000000000000000000"
+
 metrics = client.address_flow_metrics(
-    "0x0000000000000000000000000000000000000000",
+    address,
     lookback_days=30,
-    max_bytes_billed=500_000_000,  # required -- there is no unbounded default
+    max_bytes_billed=10_000_000_000,  # 10 GB (the default; a 30-day query measured ~8.3 GB)
 )
 print(metrics.tx_count_in, metrics.tx_count_out, metrics.unique_counterparties)
 print(client.wallet_label(metrics))  # e.g. "moderate-frequency"
 
-transfers = client.token_transfers("0x0000...", limit=25)
-contract = client.contract_info("0x0000...")
+transfers = client.token_transfers(address, lookback_days=30, limit=25)
+contract = client.contract_info(address)
 ```
 
 ## The `max_bytes_billed` guardrail
 
-Every query method takes `max_bytes_billed` and enforces it at the
+Every query method takes `max_bytes_billed` (default: 10 GB) and enforces it at the
 BigQuery job-config level -- a query that would scan more than the
 ceiling fails with `MaxBytesBilledExceeded` instead of silently running
-up a bill. There's no method or code path that skips this.
+up a bill. The cap can be raised or lowered but not disabled: `None`, zero, and
+negative values raise `ValueError` before any query is sent.
 
 ## The neutral-language guardrail
 

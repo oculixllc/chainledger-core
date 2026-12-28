@@ -13,27 +13,36 @@ check: anything ChainLedgerAI generates as natural-language text (e.g.
 an AI-written summary) gets checked against it before it's returned.
 """
 
+from __future__ import annotations
+
 import re
 
-# Deliberately conservative and short: false positives (blocking a
-# borderline-fine sentence) are cheap to work around by rephrasing;
-# false negatives (letting real compliance-framing language through)
-# are the actual risk this guards against. Extend this list rather than
-# narrowing it if something slips through in practice.
+# Deliberately conservative: false positives (blocking a borderline-fine
+# sentence) are cheap to work around by rephrasing; false negatives (letting
+# compliance-framing or risk-scoring language through) are the actual risk
+# this guards against. Word separators are normalized (spaces, hyphens,
+# underscores) to prevent evasion.
 BANNED_TERMS = [
     r"\bAML\b",
-    r"anti-money laundering",
-    r"\bKYC\b",
-    r"know your customer",
-    r"sanctions? (list|screening|check)",
-    r"OFAC",
-    r"risk score",
-    r"risk rating",
-    r"fraud (score|risk|detection)",
-    r"compliance (check|flag|status)",
-    r"money laundering",
-    r"suspicious activity",
-    r"watchlist",
+    r"anti[\s\-_]*money[\s\-_]*laundering",
+    r"\bK\.?Y\.?C\.?\b",
+    r"know[\s\-_]*your[\s\-_]*customer",
+    r"sanctions?(?:[\s\-_]*(?:list|screening|check|address))?",
+    r"\bOFAC\b",
+    r"risk[\s\-_]*(?:score|rating|level)",
+    r"high[\s\-_]*risk",
+    r"low[\s\-_]*risk",
+    r"fraud[\s\-_]*(?:score|risk|detection)",
+    r"compliance[\s\-_]*(?:check|flag|status|risk)",
+    r"money[\s\-_]*laundering",
+    r"suspicious[\s\-_]*activity",
+    r"watch[\s\-_]*list(?:ed|ing)?",
+    r"black[\s\-_]*list(?:ed|ing)?",
+    r"block[\s\-_]*list(?:ed|ing)?",
+    r"illicit[\s\-_]*funds?",
+    r"terrorist[\s\-_]*financing",
+    r"flagged[\s\-_]*(?:wallet|address|tx|transaction|counterparty|entity)",
+    r"pep[\s\-_]*check",
 ]
 
 _PATTERN = re.compile("|".join(BANNED_TERMS), re.IGNORECASE)
@@ -53,8 +62,17 @@ class NeutralLanguageViolation(Exception):
 
 
 def find_violations(text: str) -> list[str]:
-    """Returns the list of matched banned terms/phrases, empty if clean."""
-    return sorted({m.group(0) for m in _PATTERN.finditer(text)})
+    """Returns the list of matched banned terms/phrases, empty if clean.
+    Deduplicates case-insensitively while preserving matched casing."""
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for m in _PATTERN.finditer(text):
+        term = m.group(0)
+        norm = term.lower()
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(term)
+    return sorted(deduped, key=lambda s: s.lower())
 
 
 def assert_neutral_language(text: str) -> str:

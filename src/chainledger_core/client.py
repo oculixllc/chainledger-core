@@ -3,27 +3,21 @@ chainledger_core.client
 ========================
 
 Neutral, read-only on-chain data over Ethereum, built on Google's public
-BigQuery dataset (bigquery-public-data.crypto_ethereum). This is the
-OSS core referenced throughout the Oculix business plan as the grant
-artifact -- published to PyPI as `chainledger-core`, MIT licensed.
+BigQuery dataset (bigquery-public-data.crypto_ethereum).
 
-GUARDRAIL (non-negotiable, repeated in every Oculix planning document):
-every method here returns *metrics*, never a risk score, compliance
-flag, or AML/sanctions judgment. See guardrails.py for the code-level
-enforcement of that rule on anything this library or a caller generates
-as natural-language text.
+GUARDRAIL: every method here returns *metrics*, never a risk score,
+compliance flag, or AML/sanctions judgment. See guardrails.py for the
+code-level enforcement of that rule on natural-language text.
 
-SCHEMA NOTE: queries below are written against the well-documented public
-schema of bigquery-public-data.crypto_ethereum as of this writing. I
-can't run these against live BigQuery from where this was written (no
-network path to bigquery.googleapis.com in that environment) -- run
+SCHEMA NOTE: the test suite uses a fake client, so it does not detect
+schema changes. Public dataset schemas can drift: run
 `bq show --schema bigquery-public-data:crypto_ethereum.transactions`
-(and .token_transfers, .contracts) to confirm column names/types
-against the live dataset before relying on this in production.
+(and .token_transfers, .contracts) before relying on this in production.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Protocol
@@ -85,54 +79,64 @@ class ContractInfo:
     first_deployed: Optional[datetime]
 
 
-# Default ceiling: refuses to run a query that would scan more than this
-# many bytes, per the max_bytes_billed guardrail repeated across every
-# Oculix planning document. Callers can override per-call, but there is
-# no "no limit" default -- that's the point of the guardrail.
+# Default ceiling on bytes billed per query. Callers can override it per
+# call, but it cannot be disabled: see _validate_positive_int().
 #
-# FIX (found verifying against live BigQuery before this service's first
-# deploy): the original 500 MB default was too low to ever succeed.
-# address_flow_metrics()'s default 30-day lookback measured ~8.27 GB
-# against a real address (bq --dry_run, 2026-07-20) -- every call would
-# have hit MaxBytesBilledExceeded out of the box. transactions/token_transfers
-# are time-partitioned by block_timestamp but not clustered by address, so
-# BigQuery still scans full columns within each date partition regardless
-# of the address filter -- cost scales with lookback_days, not query
-# selectivity. 10 GB gives ~20% headroom over the default window while
-# still capping worst-case cost (a caller passing the max lookback_days=365
-# would still be rejected, which is the guardrail doing its job).
-#
-# COST NOTE, not yet resolved: at BigQuery on-demand pricing (~$6.25/TiB),
-# 8.27 GB is trivial per call (~$0.05), but chainledger's Pro tier is
-# advertised at 500,000 calls/day -- if a meaningful fraction of those are
-# full address_flow_metrics calls rather than cache hits, that's a real
-# unbounded cost exposure, not a rounding error. Worth a real pricing/
-# caching decision before Pro-tier traffic is live, not solved by this
-# constant alone.
+# address_flow_metrics() with its default 30-day lookback measured ~8.27 GB
+# (bq --dry_run, 2026-07-20). Filtering by address does not reduce the scan,
+# so cost grows with lookback_days. 10 GB leaves ~20% headroom.
 DEFAULT_MAX_BYTES_BILLED = 10_000_000_000  # 10 GB
+
+MAX_TOKEN_TRANSFERS = 500
+
+_ADDRESS_RE = re.compile(r"^0x[0-9a-f]{40}$")
+_DATASET_RE = re.compile(r"^[a-zA-Z0-9_\-]+(\.[a-zA-Z0-9_\-]+)+$")
 
 
 class ChainLedgerClient:
     def __init__(self, bq_client: BigQueryLike, *, dataset: str = "bigquery-public-data.crypto_ethereum"):
         self._bq = bq_client
-        self._dataset = dataset
+        self._dataset = _validate_dataset(dataset)
 
     def _run(self, sql: str, params: dict, max_bytes_billed: int):
         """Every query in this class goes through here, so
         max_bytes_billed is enforced in exactly one place, not
         re-implemented per method."""
-        from google.cloud import bigquery  # deferred import: keeps the
+        _validate_positive_int("max_bytes_billed", max_bytes_billed)
 
-        # Protocol-based fakes usable in tests without the real package installed
-        job_config = bigquery.QueryJobConfig(
-            query_parameters=[
-                bigquery.ScalarQueryParameter(k, _bq_param_type(v), v) for k, v in params.items()
-            ],
-            maximum_bytes_billed=max_bytes_billed,
-        )
+        # Deferred import with duck-typed fallback keeps protocol-based fakes
+        # fully functional in test environments without GCP packages installed.
+        try:
+            from google.cloud import bigquery
+
+            job_config = bigquery.QueryJobConfig(
+                query_parameters=[
+                    bigquery.ScalarQueryParameter(k, _bq_param_type(v), v) for k, v in params.items()
+                ],
+                maximum_bytes_billed=max_bytes_billed,
+            )
+        except ImportError:
+            class _FallbackScalarParam:
+                def __init__(self, name: str, param_type: str, value):
+                    self.name = name
+                    self.type_ = param_type
+                    self.value = value
+
+            class _FallbackJobConfig:
+                def __init__(self, query_parameters: list, maximum_bytes_billed: int):
+                    self.query_parameters = query_parameters
+                    self.maximum_bytes_billed = maximum_bytes_billed
+
+            job_config = _FallbackJobConfig(
+                query_parameters=[
+                    _FallbackScalarParam(k, _bq_param_type(v), v) for k, v in params.items()
+                ],
+                maximum_bytes_billed=max_bytes_billed,
+            )
+
         try:
             return list(self._bq.query(sql, job_config=job_config).result())
-        except Exception as err:  # BigQuery raises a generic Forbidden/BadRequest for this
+        except Exception as err:
             if "bytes billed" in str(err).lower() or "maximumbytesbilled" in str(err).lower():
                 raise MaxBytesBilledExceeded(
                     f"Query would exceed the {max_bytes_billed}-byte cap. "
@@ -144,13 +148,14 @@ class ChainLedgerClient:
         self, address: str, *, lookback_days: int = 30, max_bytes_billed: int = DEFAULT_MAX_BYTES_BILLED
     ) -> AddressFlowMetrics:
         address = _normalize_address(address)
+        _validate_positive_int("lookback_days", lookback_days)
         sql = f"""
             SELECT
-              COUNTIF(to_address = @address) AS tx_count_in,
-              COUNTIF(from_address = @address) AS tx_count_out,
-              SUM(IF(to_address = @address, CAST(value AS BIGNUMERIC), 0)) AS total_value_in,
-              SUM(IF(from_address = @address, CAST(value AS BIGNUMERIC), 0)) AS total_value_out,
-              COUNT(DISTINCT IF(to_address = @address, from_address, to_address)) AS unique_counterparties,
+              COUNTIF(to_address = @address AND receipt_status = 1) AS tx_count_in,
+              COUNTIF(from_address = @address AND receipt_status = 1) AS tx_count_out,
+              COALESCE(SUM(IF(to_address = @address AND receipt_status = 1, value, 0)), 0) AS total_value_in,
+              COALESCE(SUM(IF(from_address = @address AND receipt_status = 1, value, 0)), 0) AS total_value_out,
+              COUNT(DISTINCT IF(to_address = @address, IF(from_address != @address, from_address, NULL), IF(to_address != @address, to_address, NULL))) AS unique_counterparties,
               MIN(block_timestamp) AS first_seen,
               MAX(block_timestamp) AS last_seen
             FROM `{self._dataset}.transactions`
@@ -172,18 +177,25 @@ class ChainLedgerClient:
         )
 
     def token_transfers(
-        self, address: str, *, limit: int = 50, max_bytes_billed: int = DEFAULT_MAX_BYTES_BILLED
+        self, address: str, *, lookback_days: int = 30, limit: int = 50, max_bytes_billed: int = DEFAULT_MAX_BYTES_BILLED
     ) -> list[TokenTransfer]:
         address = _normalize_address(address)
-        limit = min(limit, 500)  # hard ceiling regardless of what a caller passes
+        _validate_positive_int("limit", limit)
+        _validate_positive_int("lookback_days", lookback_days)
+        limit = min(limit, MAX_TOKEN_TRANSFERS)
         sql = f"""
             SELECT token_address, from_address, to_address, value, transaction_hash, block_timestamp
             FROM `{self._dataset}.token_transfers`
-            WHERE from_address = @address OR to_address = @address
+            WHERE block_timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @lookback_days DAY)
+              AND (from_address = @address OR to_address = @address)
             ORDER BY block_timestamp DESC
             LIMIT @limit
         """
-        rows = self._run(sql, {"address": address, "limit": limit}, max_bytes_billed)
+        rows = self._run(
+            sql,
+            {"address": address, "lookback_days": lookback_days, "limit": limit},
+            max_bytes_billed,
+        )
         return [
             TokenTransfer(
                 token_address=r["token_address"],
@@ -202,6 +214,7 @@ class ChainLedgerClient:
             SELECT address, is_erc20, is_erc721, block_timestamp
             FROM `{self._dataset}.contracts`
             WHERE address = @address
+            ORDER BY block_timestamp ASC
             LIMIT 1
         """
         rows = self._run(sql, {"address": address}, max_bytes_billed)
@@ -232,10 +245,24 @@ class ChainLedgerClient:
 
 
 def _normalize_address(address: str) -> str:
+    if not isinstance(address, str):
+        raise ValueError(f"address must be a string, got {type(address).__name__}")
     address = address.strip().lower()
-    if not address.startswith("0x") or len(address) != 42:
+    if not _ADDRESS_RE.fullmatch(address):
         raise ValueError(f"'{address}' doesn't look like a valid Ethereum address (expected 0x + 40 hex chars)")
     return address
+
+
+def _validate_positive_int(name: str, value: int) -> None:
+    # bool is a subclass of int, so it needs an explicit check.
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
+
+def _validate_dataset(dataset: str) -> str:
+    if not isinstance(dataset, str) or not _DATASET_RE.fullmatch(dataset.strip()):
+        raise ValueError(f"Invalid dataset identifier {dataset!r}; expected 'project.dataset' format.")
+    return dataset.strip()
 
 
 def _empty_flow_row() -> dict:

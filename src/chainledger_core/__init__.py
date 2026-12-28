@@ -9,7 +9,7 @@ from .client import (
 )
 from .guardrails import NeutralLanguageViolation, assert_neutral_language, find_violations
 
-__version__ = "0.1.0"
+__version__ = "0.1.2"
 
 __all__ = [
     "ChainLedgerClient",
